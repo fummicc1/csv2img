@@ -49,6 +49,36 @@ class PdfMakerTests: XCTestCase {
         }
     }
 
+    private func pageTexts(in pdf: PDFDocument) -> [String] {
+        (0..<pdf.pageCount).map { pdf.page(at: $0)?.string ?? "" }
+    }
+
+    private func occurrences(of token: String, in text: String) -> Int {
+        text.components(separatedBy: token).count - 1
+    }
+
+    private func charactersOutsideMargins(in pdf: PDFDocument) -> [Character] {
+        let margin = PdfLayoutCalculator(fontSize: 12).pageMargin - 1
+        return placedCharacters(in: pdf)
+            .filter { $0.bounds.minX < margin || $0.bounds.maxX > $0.pageBounds.maxX - margin }
+            .map(\.character)
+    }
+
+    private func wideTable(columnCount: Int, rowCount: Int) -> (columns: [Csv.Column], rows: [Csv.Row]) {
+        let columns = makeColumns((0..<columnCount).map { "WideHeaderNumber\($0)Padding" })
+        let rows = makeRows(
+            (0..<rowCount).map { row in (0..<columnCount).map { "r\(row)c\($0)e" } }
+        )
+        return (columns, rows)
+    }
+
+    private func rowIndexes(in text: String, column: Int) throws -> [Int] {
+        let regex = try NSRegularExpression(pattern: "r(\\d+)c\(column)e")
+        let source = text as NSString
+        return regex.matches(in: text, range: NSRange(location: 0, length: source.length))
+            .compactMap { Int(source.substring(with: $0.range(at: 1))) }
+    }
+
     private func assertLongCellStaysInItsColumn(
         _ longText: String,
         file: StaticString = #filePath,
@@ -380,5 +410,126 @@ class PdfMakerTests: XCTestCase {
         XCTAssertEqual(try midY(of: "t"), firstLine, accuracy: 1)
         XCTAssertEqual(try midY(of: "d"), secondLine, accuracy: 1)
         XCTAssertGreaterThan(firstLine, secondLine + 5)
+    }
+
+    // MARK: - T551-T557: Columns split across pages
+
+    /// T551: Every header and every value appears exactly once when the columns do not fit one page.
+    func testT551_everyColumnIsDrawnOnce() throws {
+        let columnCount = 30
+        let columns = makeColumns((0..<columnCount).map { "Head\($0)x" })
+        let rows = makeRows([(0..<columnCount).map { "cell\($0)x" }])
+        let pdfMaker = makePdfMaker(metadata: PDFMetadata(size: .a5, orientation: .portrait))
+
+        let pdf = try pdfMaker.make(columns: columns, rows: rows) { _ in }
+
+        let text = pageTexts(in: pdf).joined(separator: "\n")
+        let wrongCount = (0..<columnCount).flatMap { ["Head\($0)x", "cell\($0)x"] }
+            .filter { occurrences(of: $0, in: text) != 1 }
+        XCTAssertEqual(wrongCount, [], "Tokens that are missing or repeated")
+    }
+
+    /// T552: No character is drawn outside the horizontal margins when the columns do not fit one page.
+    func testT552_columnsStayInsideMargins() throws {
+        let columnCount = 30
+        let columns = makeColumns((0..<columnCount).map { "Head\($0)x" })
+        let rows = makeRows([(0..<columnCount).map { "cell\($0)x" }])
+        let pdfMaker = makePdfMaker(metadata: PDFMetadata(size: .a5, orientation: .portrait))
+
+        let pdf = try pdfMaker.make(columns: columns, rows: rows) { _ in }
+
+        XCTAssertEqual(charactersOutsideMargins(in: pdf), [])
+    }
+
+    /// T553: A table whose columns fit keeps one page per group of rows, with every header on each page.
+    func testT553_fittingColumnsAreNotSplit() throws {
+        let columns = makeColumns(["Alpha", "Beta", "Gamma"])
+        let rows = makeRows((0..<50).map { ["a\($0)", "b\($0)", "c\($0)"] })
+        let pdfMaker = makePdfMaker(metadata: PDFMetadata(size: .a5, orientation: .portrait))
+
+        let pdf = try pdfMaker.make(columns: columns, rows: rows) { _ in }
+
+        let texts = pageTexts(in: pdf)
+        XCTAssertEqual(texts.count, 3)
+        for text in texts {
+            XCTAssertTrue(["Alpha", "Beta", "Gamma"].allSatisfy(text.contains))
+        }
+    }
+
+    /// T554: All rows of the first group of columns come before the second group.
+    func testT554_pagesGoDownThenAcross() throws {
+        let table = wideTable(columnCount: 4, rowCount: 30)
+        let pdfMaker = makePdfMaker(metadata: PDFMetadata(size: .a5, orientation: .portrait))
+
+        let pdf = try pdfMaker.make(columns: table.columns, rows: table.rows) { _ in }
+
+        let texts = pageTexts(in: pdf)
+        XCTAssertEqual(texts.count, 4)
+        guard texts.count == 4 else { return }
+        for index in [0, 1] {
+            XCTAssertTrue(texts[index].contains("WideHeaderNumber0Padding"))
+            XCTAssertTrue(texts[index].contains("WideHeaderNumber1Padding"))
+            XCTAssertFalse(texts[index].contains("WideHeaderNumber2Padding"))
+        }
+        for index in [2, 3] {
+            XCTAssertTrue(texts[index].contains("WideHeaderNumber2Padding"))
+            XCTAssertTrue(texts[index].contains("WideHeaderNumber3Padding"))
+            XCTAssertFalse(texts[index].contains("WideHeaderNumber0Padding"))
+        }
+        XCTAssertTrue(texts[0].contains("r0c0e"))
+        XCTAssertTrue(texts[1].contains("r29c1e"))
+        XCTAssertTrue(texts[2].contains("r0c2e"))
+        XCTAssertTrue(texts[3].contains("r29c3e"))
+    }
+
+    /// T555: Page numbers run through all pages.
+    func testT555_pageNumbersRunThroughAllPages() throws {
+        let table = wideTable(columnCount: 4, rowCount: 30)
+        let pdfMaker = makePdfMaker(metadata: PDFMetadata(size: .a5, orientation: .portrait))
+
+        let pdf = try pdfMaker.make(columns: table.columns, rows: table.rows) { _ in }
+
+        let texts = pageTexts(in: pdf).map { $0.filter { !$0.isWhitespace } }
+        XCTAssertEqual(texts.count, 4)
+        for (index, text) in texts.enumerated() {
+            XCTAssertTrue(text.hasSuffix("\(index + 1)/4"), "Page \(index + 1) ends with \(text.suffix(8))")
+        }
+    }
+
+    /// T556: A column wider than the page wraps to the page width, header included.
+    func testT556_columnWiderThanPageWraps() throws {
+        let header = Array(repeating: "header", count: 30).joined(separator: " ")
+        let value = Array(repeating: "value", count: 60).joined(separator: " ")
+        let columns = makeColumns([header, "Second"])
+        let rows = makeRows([[value, "ZZZ"]])
+        let pdfMaker = makePdfMaker(metadata: PDFMetadata(size: .a5, orientation: .portrait))
+
+        let pdf = try pdfMaker.make(columns: columns, rows: rows) { _ in }
+
+        XCTAssertEqual(charactersOutsideMargins(in: pdf), [])
+        let drawn = pageTexts(in: pdf).joined().filter { !$0.isWhitespace }
+        XCTAssertTrue(drawn.contains(header.filter { !$0.isWhitespace }))
+        XCTAssertTrue(drawn.contains(value.filter { !$0.isWhitespace }))
+        XCTAssertTrue(drawn.contains("ZZZ"))
+    }
+
+    /// T557: Pages with the same position in each group of columns hold the same rows.
+    func testT557_groupsBreakRowsAtTheSamePlace() throws {
+        var table = wideTable(columnCount: 4, rowCount: 30)
+        let tallRow = 3
+        table.rows[tallRow] = Csv.Row(
+            index: tallRow + 1,
+            values: ["r\(tallRow)c0e\nsecond\nthird\nfourth", "r\(tallRow)c1e", "r\(tallRow)c2e", "r\(tallRow)c3e"]
+        )
+        let pdfMaker = makePdfMaker(metadata: PDFMetadata(size: .a5, orientation: .portrait))
+
+        let pdf = try pdfMaker.make(columns: table.columns, rows: table.rows) { _ in }
+
+        let texts = pageTexts(in: pdf)
+        XCTAssertEqual(texts.count, 4)
+        guard texts.count == 4 else { return }
+        XCTAssertEqual(try rowIndexes(in: texts[0], column: 0), try rowIndexes(in: texts[2], column: 2))
+        XCTAssertEqual(try rowIndexes(in: texts[1], column: 0), try rowIndexes(in: texts[3], column: 2))
+        XCTAssertEqual(try rowIndexes(in: texts[0], column: 0) + rowIndexes(in: texts[1], column: 0), Array(0..<30))
     }
 }

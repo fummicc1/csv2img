@@ -191,6 +191,53 @@ final class PdfLayoutCalculatorTests: XCTestCase {
         XCTAssertEqual(height, expectedHeight, accuracy: 1.0, "Empty cells should use minimum row height")
     }
 
+    // MARK: - Column Groups (T408-T409)
+
+    /// T408: Columns whose headers fit the page stay in one group, with the wide ones narrowed.
+    func testT408_columnsStayTogetherWhenHeadersFit() {
+        let calc = makeCalculator()
+        let columns = makeColumns(["A", "B", "C"])
+        let rows = makeRows([(0..<3).map { _ in String(repeating: "wide value ", count: 20) }])
+        let pageSize = PdfSize.a5.size(orientation: .portrait)
+
+        let layout = calc.calculateFixedSize(columns: columns, rows: rows, pageSize: pageSize)
+
+        XCTAssertEqual(Set(layout.pages.map(\.columnRange)), [0..<3])
+        XCTAssertLessThanOrEqual(layout.columnWidths.reduce(0, +), pageSize.width - calc.pageMargin * 2 + 0.01)
+    }
+
+    /// T409: When the headers alone do not fit, every group of columns fits the page and no column is left out.
+    func testT409_columnGroupsFitThePage() {
+        let calc = makeCalculator()
+        let columns = makeColumns((0..<30).map { "Header\($0)" })
+        let rows = makeRows([(0..<30).map { "value\($0)" }])
+        let pageSize = PdfSize.a5.size(orientation: .portrait)
+        let available = pageSize.width - calc.pageMargin * 2
+
+        let layout = calc.calculateFixedSize(columns: columns, rows: rows, pageSize: pageSize)
+
+        let groups = layout.pages.map(\.columnRange)
+        XCTAssertGreaterThan(groups.count, 1)
+        XCTAssertEqual(groups.flatMap { Array($0) }, Array(0..<30))
+        for group in groups {
+            XCTAssertLessThanOrEqual(layout.columnWidths[group].reduce(0, +), available + 0.01)
+        }
+        XCTAssertEqual(layout.pages.map(\.pageNumber), Array(1...groups.count))
+    }
+
+    /// T415: A column with a long header keeps its header width, and the other columns give up the space instead of the table growing past the page.
+    func testT415_longHeaderDoesNotPushTableOverThePage() {
+        let calc = makeCalculator()
+        let columns = makeColumns(["A", String(repeating: "LongHeader", count: 4)])
+        let rows = makeRows([[String(repeating: "value ", count: 6), String(repeating: "value ", count: 12)]])
+        let pageSize = PdfSize.a5.size(orientation: .portrait)
+
+        let layout = calc.calculateFixedSize(columns: columns, rows: rows, pageSize: pageSize)
+
+        XCTAssertEqual(Set(layout.pages.map(\.columnRange)), [0..<2])
+        XCTAssertLessThanOrEqual(layout.columnWidths.reduce(0, +), pageSize.width - calc.pageMargin * 2 + 0.01)
+    }
+
     // MARK: - Page Splitting Tests (T421-T427)
 
     /// T421: All rows fit in one page.
@@ -203,7 +250,8 @@ final class PdfLayoutCalculatorTests: XCTestCase {
         let pages = calc.splitIntoPages(
             rowHeights: rowHeights,
             headerHeight: headerHeight,
-            availablePageHeight: availablePageHeight
+            availablePageHeight: availablePageHeight,
+            columnGroups: [0..<1]
         )
 
         XCTAssertEqual(pages.count, 1)
@@ -223,7 +271,8 @@ final class PdfLayoutCalculatorTests: XCTestCase {
         let pages = calc.splitIntoPages(
             rowHeights: rowHeights,
             headerHeight: headerHeight,
-            availablePageHeight: availablePageHeight
+            availablePageHeight: availablePageHeight,
+            columnGroups: [0..<1]
         )
 
         XCTAssertEqual(pages.count, 2)
@@ -243,7 +292,8 @@ final class PdfLayoutCalculatorTests: XCTestCase {
         let pages = calc.splitIntoPages(
             rowHeights: rowHeights,
             headerHeight: headerHeight,
-            availablePageHeight: availablePageHeight
+            availablePageHeight: availablePageHeight,
+            columnGroups: [0..<1]
         )
 
         XCTAssertGreaterThan(pages.count, 2, "100 rows in small pages should produce > 2 pages")
@@ -262,7 +312,8 @@ final class PdfLayoutCalculatorTests: XCTestCase {
         let pages = calc.splitIntoPages(
             rowHeights: rowHeights,
             headerHeight: headerHeight,
-            availablePageHeight: availablePageHeight
+            availablePageHeight: availablePageHeight,
+            columnGroups: [0..<1]
         )
 
         // Verify contiguous coverage
@@ -285,7 +336,8 @@ final class PdfLayoutCalculatorTests: XCTestCase {
         let pages = calc.splitIntoPages(
             rowHeights: [],
             headerHeight: 25.0,
-            availablePageHeight: 500.0
+            availablePageHeight: 500.0,
+            columnGroups: [0..<1]
         )
 
         XCTAssertEqual(pages.count, 1)
@@ -322,7 +374,8 @@ final class PdfLayoutCalculatorTests: XCTestCase {
         let pages = calc.splitIntoPages(
             rowHeights: rowHeights,
             headerHeight: headerHeight,
-            availablePageHeight: availablePageHeight
+            availablePageHeight: availablePageHeight,
+            columnGroups: [0..<1]
         )
 
         // Verify all rows are covered

@@ -382,8 +382,8 @@ final class PdfMaker: PdfMakerType {
 
             drawHeaderRow(
                 context: context,
-                columns: columns,
-                columnWidths: layout.columnWidths,
+                columns: Array(columns[page.columnRange]),
+                columnWidths: Array(layout.columnWidths[page.columnRange]),
                 headerHeight: layout.headerHeight,
                 calculator: calculator,
                 xOffset: xOffset,
@@ -536,6 +536,7 @@ extension PdfMaker {
         let dataAreaHeight = pageRowHeights.reduce(0, +)
         // Data area top sits just below the header
         let dataAreaTop = yBase + dataAreaHeight
+        let tableWidth = columnWidths[page.columnRange].reduce(0, +)
 
         // Draw each row from top to bottom (highest Y to lowest Y)
         var currentY = dataAreaTop
@@ -546,19 +547,20 @@ extension PdfMaker {
             // Horizontal separator at row bottom
             context.move(to: CGPoint(x: xOffset, y: rowBottom))
             context.addLine(
-                to: CGPoint(x: xOffset + columnWidths.reduce(0, +), y: rowBottom)
+                to: CGPoint(x: xOffset + tableWidth, y: rowBottom)
             )
 
             let row = rows[globalIndex]
             var colX = xOffset
-            for (colIndex, text) in row.values.enumerated() {
-                guard colIndex < columnWidths.count, colIndex < styles.count else { continue }
+            for colIndex in page.columnRange {
+                guard colIndex < row.values.count, colIndex < styles.count else { break }
+                let text = row.values[colIndex]
+                let colWidth = columnWidths[colIndex]
                 if text.isEmpty {
-                    colX += columnWidths[colIndex]
+                    colX += colWidth
                     continue
                 }
 
-                let colWidth = columnWidths[colIndex]
                 drawCellText(
                     text,
                     color: styles[colIndex].displayableColor(),
