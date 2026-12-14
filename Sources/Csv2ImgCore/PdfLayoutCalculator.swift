@@ -18,6 +18,7 @@ struct PdfLayoutCalculator {
         let pageNumber: Int
         let totalPages: Int
         let rowRange: Range<Int>
+        let columnRange: Range<Int>
     }
 
     let fontSize: Double
@@ -26,6 +27,7 @@ struct PdfLayoutCalculator {
     let pageMargin: Double
     let pageNumberAreaHeight: Double
     private let lineHeight: Double
+    private let widthTolerance = 0.01
 
     init(
         fontSize: Double,
@@ -61,7 +63,8 @@ struct PdfLayoutCalculator {
         let pages = splitIntoPages(
             rowHeights: rowHeights,
             headerHeight: headerHeight,
-            availablePageHeight: maxRowsHeight
+            availablePageHeight: maxRowsHeight,
+            columnGroups: [columns.indices]
         )
 
         return PageLayout(
@@ -81,6 +84,7 @@ struct PdfLayoutCalculator {
     ) -> PageLayout {
         let availableWidth = pageSize.width - pageMargin * 2
         let colWidths = calculateColumnWidths(columns: columns, rows: rows, availableWidth: availableWidth)
+        let columnGroups = groupColumns(widths: colWidths, availableWidth: availableWidth)
         let headerHeight = calculateHeaderHeight(columns: columns, columnWidths: colWidths)
         let rowHeights = rows.map { calculateRowHeight(values: $0.values, columnWidths: colWidths) }
 
@@ -89,7 +93,8 @@ struct PdfLayoutCalculator {
         let pages = splitIntoPages(
             rowHeights: rowHeights,
             headerHeight: headerHeight,
-            availablePageHeight: availablePageHeight
+            availablePageHeight: availablePageHeight,
+            columnGroups: columnGroups
         )
 
         return PageLayout(
@@ -126,11 +131,36 @@ struct PdfLayoutCalculator {
                 let minWidths = columns.map { col -> Double in
                     Double(col.name.getSize(fontSize: fontSize).width) + horizontalPadding * 2
                 }
-                widths = fit(widths: widths, minWidths: minWidths, targetTotal: available)
+                if minWidths.reduce(0, +) > available {
+                    widths = widths.map { min($0, available) }
+                } else {
+                    widths = fit(widths: widths, minWidths: minWidths, targetTotal: available)
+                }
             }
         }
 
         return widths
+    }
+
+    // MARK: - Column Groups
+
+    /// Packs columns from the left into groups that each fit the available width; every group becomes its own run of pages.
+    func groupColumns(widths: [Double], availableWidth: Double) -> [Range<Int>] {
+        guard !widths.isEmpty else { return [0..<0] }
+
+        var groups: [Range<Int>] = []
+        var start = 0
+        var used = 0.0
+        for (index, width) in widths.enumerated() {
+            if start < index && used + width > availableWidth + widthTolerance {
+                groups.append(start..<index)
+                start = index
+                used = 0
+            }
+            used += width
+        }
+        groups.append(start..<widths.count)
+        return groups
     }
 
     // MARK: - Row Heights
@@ -193,12 +223,9 @@ struct PdfLayoutCalculator {
     func splitIntoPages(
         rowHeights: [Double],
         headerHeight: Double,
-        availablePageHeight: Double
+        availablePageHeight: Double,
+        columnGroups: [Range<Int>]
     ) -> [PageContent] {
-        guard !rowHeights.isEmpty else {
-            return [PageContent(pageNumber: 1, totalPages: 1, rowRange: 0..<0)]
-        }
-
         var pages: [Range<Int>] = []
         var currentPageStart = 0
         var remainingHeight = availablePageHeight
@@ -216,9 +243,20 @@ struct PdfLayoutCalculator {
             pages.append(currentPageStart..<rowHeights.count)
         }
 
-        let totalPages = pages.count
-        return pages.enumerated().map { (i, range) in
-            PageContent(pageNumber: i + 1, totalPages: totalPages, rowRange: range)
+        if pages.isEmpty {
+            pages.append(0..<0)
+        }
+
+        let totalPages = pages.count * columnGroups.count
+        return columnGroups.enumerated().flatMap { (groupIndex, columnRange) in
+            pages.enumerated().map { (pageIndex, rowRange) in
+                PageContent(
+                    pageNumber: groupIndex * pages.count + pageIndex + 1,
+                    totalPages: totalPages,
+                    rowRange: rowRange,
+                    columnRange: columnRange
+                )
+            }
         }
     }
 
@@ -235,15 +273,26 @@ struct PdfLayoutCalculator {
     /// Narrow columns keep their natural width and only the wide ones give up space, so short values are not wrapped because of one long column.
     private func fit(widths: [Double], minWidths: [Double], targetTotal: Double) -> [Double] {
         var result = widths
-        var remainingWidth = targetTotal
-        var remainingCount = widths.count
+        var pinned = Set<Int>()
 
-        for i in widths.indices.sorted(by: { widths[$0] < widths[$1] }) {
-            let share = remainingWidth / Double(remainingCount)
-            result[i] = max(min(widths[i], share), minWidths[i])
-            remainingWidth -= result[i]
-            remainingCount -= 1
+        while true {
+            let free = widths.indices.filter { !pinned.contains($0) }
+            var remainingWidth = targetTotal - pinned.reduce(0) { $0 + minWidths[$1] }
+            var remainingCount = free.count
+            for i in free.sorted(by: { widths[$0] < widths[$1] }) {
+                let share = remainingWidth / Double(remainingCount)
+                result[i] = min(widths[i], share)
+                remainingWidth -= result[i]
+                remainingCount -= 1
+            }
+
+            // A column never gets narrower than its header, so the space it keeps has to come from the others.
+            let tooNarrow = free.filter { result[$0] < minWidths[$0] }
+            if tooNarrow.isEmpty { return result }
+            for i in tooNarrow {
+                result[i] = minWidths[i]
+                pinned.insert(i)
+            }
         }
-        return result
     }
 }
